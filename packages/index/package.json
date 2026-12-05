@@ -1,7 +1,7 @@
 {
   "name": "@myceliumhq/index",
   "version": "1.1.1",
-  "description": "Local-first semantic index: sqlite-vec vector store, incremental content-hash sync, and hybrid lexical/semantic search via Reciprocal Rank Fusion.",
+  "description": "Semantic index with SQLite or PostgreSQL storage, incremental content-hash sync, and hybrid search via Reciprocal Rank Fusion.",
   "type": "module",
   "license": "MIT",
   "publishConfig": {
@@ -40,9 +40,11 @@
   ],
   "dependencies": {
     "@myceliumhq/embed": "^1.0.0",
+    "pg": "^8.23.1",
     "sqlite-vec": "^0.1.9"
   },
   "devDependencies": {
+    "@types/pg": "^8.23.1",
     "typescript": "^7.0.2",
     "vitest": "^4.1.12"
   }

@@ -49,6 +49,19 @@ export type OpenStoreResult =
   | { available: true; store: SemanticIndexStore }
   | { available: false; reason: string };
 
+export type IndexStore = {
+  [K in
+    | "getSyncWatermark"
+    | "setSyncWatermark"
+    | "getSourceContentHash"
+    | "upsertSource"
+    | "deleteSource"
+    | "listSourceIds"
+    | "knnSearch"]: (
+    ...args: Parameters<SemanticIndexStore[K]>
+  ) => ReturnType<SemanticIndexStore[K]> | Promise<ReturnType<SemanticIndexStore[K]>>;
+};
+
 // Owns the private SQLite file: schema, identity/drift detection, per-source
 // chunk+vector storage, sync watermark, and a brute-force cosine KNN query.
 // Vector-only — the source system's own lexical search supplies the other
