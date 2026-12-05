@@ -9,7 +9,7 @@ import { type ChunkHit, type IndexIdentity, identitiesMatch, type UpsertChunk } 
 const schema = `
 CREATE TABLE IF NOT EXISTS semantic_index_meta (id integer PRIMARY KEY CHECK (id = 1), provider_id text NOT NULL, model text NOT NULL, dimensions integer NOT NULL, chunk_tokens integer NOT NULL, chunk_overlap integer NOT NULL);
 CREATE TABLE IF NOT EXISTS semantic_sources (source_id text PRIMARY KEY, content_hash text NOT NULL, modified_at text NOT NULL, indexed_at text NOT NULL);
-CREATE TABLE IF NOT EXISTS semantic_chunks (id text PRIMARY KEY, source_id text NOT NULL, start_line integer NOT NULL, end_line integer NOT NULL, text text NOT NULL, hash text NOT NULL, embedding double precision[] NOT NULL);
+CREATE TABLE IF NOT EXISTS semantic_chunks (id text PRIMARY KEY, source_id text NOT NULL, start_line integer NOT NULL, end_line integer NOT NULL, text text NOT NULL, hash text NOT NULL, embedding vector NOT NULL);
 CREATE INDEX IF NOT EXISTS semantic_chunks_source_id ON semantic_chunks(source_id);
 CREATE TABLE IF NOT EXISTS semantic_sync_state (id integer PRIMARY KEY CHECK (id = 1), watermark text, updated_at text NOT NULL);
 `;
@@ -57,6 +57,28 @@ class PostgresStore implements IndexStore {
           ],
         );
       }
+      const { rows: columns } = await client.query(`SELECT t.typname, a.atttypmod
+        FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid
+        WHERE a.attrelid = 'semantic_chunks'::regclass AND a.attname = 'embedding' AND NOT a.attisdropped`);
+      const needsConversion =
+        columns[0]?.typname !== "vector" || columns[0]?.atttypmod !== identity.dimensions;
+      if (needsConversion || identity.dimensions > 2000) {
+        const { rows: indexes } =
+          await client.query(`SELECT format('%I.%I', n.nspname, i.relname) AS name
+          FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_namespace n ON n.oid = i.relnamespace
+          WHERE x.indrelid = 'semantic_chunks'::regclass AND i.relname = 'semantic_chunks_embedding_hnsw'`);
+        if (indexes[0]) await client.query(`DROP INDEX ${indexes[0].name}`);
+      }
+      if (needsConversion) {
+        await client.query(
+          `ALTER TABLE semantic_chunks ALTER COLUMN embedding TYPE vector(${identity.dimensions}) USING embedding::vector(${identity.dimensions})`,
+        );
+      }
+      if (identity.dimensions <= 2000) {
+        await client.query(
+          "CREATE INDEX IF NOT EXISTS semantic_chunks_embedding_hnsw ON semantic_chunks USING hnsw (embedding vector_cosine_ops)",
+        );
+      }
       await client.query("COMMIT");
     } catch (error) {
       await client.query("ROLLBACK");
@@ -99,7 +121,7 @@ class PostgresStore implements IndexStore {
           chunk.endLine,
           chunk.text,
           chunk.hash,
-          chunk.embedding,
+          JSON.stringify(chunk.embedding),
         ]);
       }
       await client.query(
@@ -138,13 +160,13 @@ class PostgresStore implements IndexStore {
   }
   async knnSearch(vector: number[], limit: number): Promise<ChunkHit[]> {
     this.validate(vector);
-    // shortcut: exact full scan is linear in chunk count, use pgvector when scale demands an index.
+    if (vector.every((value) => value === 0)) return [];
     const { rows } = await this.pool.query(
       `SELECT c.id, c.source_id, c.start_line, c.end_line, c.text,
-      sum(a.x * a.y) / NULLIF(sqrt(sum(a.x*a.x) * sum(a.y*a.y)), 0) AS score
-      FROM semantic_chunks c CROSS JOIN LATERAL unnest(c.embedding, $1::double precision[]) AS a(x,y)
-      GROUP BY c.id ORDER BY score DESC NULLS LAST LIMIT $2`,
-      [vector, limit],
+      1 - (c.embedding <=> $1::vector) AS score
+      FROM semantic_chunks c WHERE (c.embedding <=> $1::vector) < 'Infinity'::float8
+      ORDER BY c.embedding <=> $1::vector LIMIT $2`,
+      [JSON.stringify(vector), limit],
     );
     return rows.map((row) => ({
       chunkId: row.id,
@@ -171,7 +193,8 @@ export async function openPostgresSemanticIndex(
 > {
   if (
     !Number.isInteger(config.embeddingProvider.dimensions) ||
-    config.embeddingProvider.dimensions <= 0
+    config.embeddingProvider.dimensions <= 0 ||
+    config.embeddingProvider.dimensions > 16000
   )
     return { available: false, reason: "@myceliumhq/index: invalid embedding dimensions" };
   const pool = new pg.Pool({ connectionString: config.connectionString });
