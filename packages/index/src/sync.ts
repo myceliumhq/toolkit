@@ -2,7 +2,7 @@ import type { EmbeddingProvider } from "@myceliumhq/embed";
 import { chunkText } from "./chunking.js";
 import { runWithConcurrency } from "./host.js";
 import type { SourceAdapter } from "./index.js";
-import type { SemanticIndexStore } from "./store.js";
+import type { IndexStore } from "./store.js";
 import type { UpsertChunk } from "./types.js";
 
 export interface SyncLogger {
@@ -21,7 +21,7 @@ export interface SyncSummary {
 
 export interface RunSyncParams<TId extends string | number> {
   adapter: SourceAdapter<TId>;
-  store: SemanticIndexStore;
+  store: IndexStore;
   embeddingProvider: EmbeddingProvider;
   chunkTokens: number;
   chunkOverlap: number;
@@ -49,7 +49,7 @@ export async function runIncrementalSync<TId extends string | number>(
   const { adapter, store, maxItemsPerSync, embedConcurrency } = params;
   const summary: SyncSummary = { processed: 0, skippedUnchanged: 0, failed: 0, reachedEnd: false };
 
-  const watermark = store.getSyncWatermark();
+  const watermark = await store.getSyncWatermark();
   const pageSize = Math.max(1, embedConcurrency) * 10;
   const iterator = adapter.listChanged(watermark)[Symbol.asyncIterator]();
 
@@ -64,7 +64,7 @@ export async function runIncrementalSync<TId extends string | number>(
       page.push(next.value);
       if (page.length >= pageSize) {
         await processPage(page, params, summary);
-        store.setSyncWatermark(page.at(-1)?.modifiedAt);
+        await store.setSyncWatermark(page.at(-1)?.modifiedAt);
         page = [];
       }
     }
@@ -74,7 +74,7 @@ export async function runIncrementalSync<TId extends string | number>(
 
   if (page.length > 0) {
     await processPage(page, params, summary);
-    store.setSyncWatermark(page.at(-1)?.modifiedAt);
+    await store.setSyncWatermark(page.at(-1)?.modifiedAt);
   }
 
   return summary;
@@ -90,7 +90,7 @@ async function processPage<TId extends string | number>(
   const tasks = page.map((item) => async () => {
     const sourceId = String(item.id);
     try {
-      if (store.getSourceContentHash(sourceId) === item.contentHash) {
+      if ((await store.getSourceContentHash(sourceId)) === item.contentHash) {
         summary.skippedUnchanged += 1;
         return;
       }
@@ -110,7 +110,7 @@ async function processPage<TId extends string | number>(
           embedding: embeddings[i] ?? [],
         }));
       }
-      store.upsertSource(sourceId, item.contentHash, item.modifiedAt, upsertChunks);
+      await store.upsertSource(sourceId, item.contentHash, item.modifiedAt, upsertChunks);
       summary.processed += 1;
     } catch (err) {
       summary.failed += 1;

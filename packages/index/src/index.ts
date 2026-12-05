@@ -156,6 +156,11 @@ export class SemanticIndex {
 }
 
 export { type Chunk, type ChunkOptions, chunkText } from "./chunking.js";
+export {
+  openPostgresSemanticIndex,
+  PostgresSemanticIndex,
+  type PostgresSemanticIndexConfig,
+} from "./postgres.js";
 export { type ReconcileSummary, runReconcile } from "./reconcile.js";
 export { type SearchDeps, searchSemantic } from "./search.js";
 export { type OpenStoreResult, SemanticIndexStore } from "./store.js";

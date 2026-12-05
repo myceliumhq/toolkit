@@ -1,9 +1,9 @@
 import type { EmbeddingProvider } from "@myceliumhq/embed";
-import type { SemanticIndexStore } from "./store.js";
+import type { IndexStore } from "./store.js";
 import type { SemanticMatch } from "./types.js";
 
 export interface SearchDeps {
-  store: SemanticIndexStore;
+  store: IndexStore;
   embeddingProvider: EmbeddingProvider;
   queryTimeoutMs: number;
   logger?: { warn: (message: string) => void };
@@ -42,7 +42,10 @@ async function runQuery(
   limit: number,
 ): Promise<SemanticMatch[]> {
   const queryEmbedding = await deps.embeddingProvider.embedQuery(searchTerm);
-  const hits = deps.store.knnSearch(queryEmbedding, Math.max(limit, 1) * CANDIDATE_OVERSAMPLE);
+  const hits = await deps.store.knnSearch(
+    queryEmbedding,
+    Math.max(limit, 1) * CANDIDATE_OVERSAMPLE,
+  );
 
   const bestPerSource = new Map<
     string,

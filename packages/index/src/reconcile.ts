@@ -1,5 +1,5 @@
 import type { SourceAdapter } from "./index.js";
-import type { SemanticIndexStore } from "./store.js";
+import type { IndexStore } from "./store.js";
 
 export interface ReconcileSummary {
   // False when the adapter has no listAllIds -- nothing to reconcile
@@ -19,7 +19,7 @@ export interface ReconcileSummary {
 // watermark-driven sync loop in sync.ts.
 export async function runReconcile<TId extends string | number>(
   adapter: SourceAdapter<TId>,
-  store: SemanticIndexStore,
+  store: IndexStore,
 ): Promise<ReconcileSummary> {
   if (!adapter.listAllIds) {
     return { supported: false, checked: 0, deleted: 0 };
@@ -31,9 +31,9 @@ export async function runReconcile<TId extends string | number>(
   }
 
   let deleted = 0;
-  for (const sourceId of store.listSourceIds()) {
+  for (const sourceId of await store.listSourceIds()) {
     if (!liveIds.has(sourceId)) {
-      store.deleteSource(sourceId);
+      await store.deleteSource(sourceId);
       deleted += 1;
     }
   }
