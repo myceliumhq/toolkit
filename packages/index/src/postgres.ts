@@ -32,8 +32,11 @@ CREATE TABLE IF NOT EXISTS semantic_durable_queue (seq bigserial PRIMARY KEY, it
 CREATE TABLE IF NOT EXISTS semantic_recovery (id integer PRIMARY KEY CHECK (id = 1), phase text NOT NULL, cursor text);
 `;
 
+const MAX_PENDING_SEARCH_CONNECTIONS = 4;
+
 export class PostgresStore implements IndexStore {
   private readonly localLock = new LocalSyncLock();
+  private pendingSearchConnections = 0;
   constructor(
     private readonly pool: pg.Pool,
     private readonly dimensions: number,
@@ -381,7 +384,16 @@ export class PostgresStore implements IndexStore {
     checkDeadline: () => void,
   ): Promise<ChunkHit[]> {
     checkDeadline();
-    const client = await this.pool.connect();
+    if (this.pendingSearchConnections >= MAX_PENDING_SEARCH_CONNECTIONS) {
+      throw new Error("@myceliumhq/index: search connection capacity exhausted");
+    }
+    this.pendingSearchConnections++;
+    let client: pg.PoolClient;
+    try {
+      client = await this.pool.connect();
+    } finally {
+      this.pendingSearchConnections--;
+    }
     let begun = false;
     try {
       checkDeadline();

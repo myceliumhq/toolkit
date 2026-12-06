@@ -28,7 +28,14 @@ existing `search(term, limit, logger?)` remains fail-open and returns `[]` on
 those errors. A timed-out embedding or pool waiter cannot start a vector query
 later, but the timeout cannot cancel embedding or a database query already in
 flight. A timed-out PostgreSQL pool waiter can remain queued until it receives
-and releases a connection, but it does not start a database query. Synchronous
+and releases a connection, but it does not start a database query. Each index
+handle permits at most four pending PostgreSQL search connection acquisitions;
+additional searches fail immediately instead of joining the pool queue. The
+bound includes expired waiters until they receive and release a connection,
+so new searches can be rejected while those waiters drain. Strict search
+rejects; legacy search returns `[]` and warns. If connection attempts never
+settle, capacity remains exhausted until the pool recovers or is closed.
+Synchronous
 SQLite queries can block the event loop past the deadline
 and only reject after they return. Neither
 search method authorizes results or makes a hash check atomic with search.

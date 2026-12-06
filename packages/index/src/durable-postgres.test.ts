@@ -8,48 +8,88 @@ import type { IndexStore } from "./store.js";
 
 const url = process.env.TEST_POSTGRES_URL;
 
-test("PostgreSQL pool waiter never runs a vector query after search timeout", {
+test("PostgreSQL bounds expired pool waiters and recovers after saturation", {
   skip: !url,
 }, async () => {
-  const pool = new pg.Pool({ connectionString: url, max: 1 });
-  const store = new PostgresStore(pool, 1);
+  const admin = new pg.Pool({ connectionString: url });
+  const schema = `search_${randomUUID().replaceAll("-", "")}`;
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  await admin.query(
+    `CREATE TABLE ${schema}.semantic_index_meta (id integer primary key, provider_id text, model text, dimensions integer, chunk_tokens integer, chunk_overlap integer)`,
+  );
+  await admin.query(
+    `INSERT INTO ${schema}.semantic_index_meta VALUES (1, 'fake', 'fake', 2, 10, 0)`,
+  );
+  await admin.query(
+    `CREATE TABLE ${schema}.semantic_chunks (id text, source_id text, start_line integer, end_line integer, text text, embedding vector(2))`,
+  );
+  await admin.query(
+    `INSERT INTO ${schema}.semantic_chunks VALUES ('one:1-1', 'one', 1, 1, 'hello', '[1,0]')`,
+  );
+  const connection = new URL(url as string);
+  connection.searchParams.set("options", `-csearch_path=${schema},public`);
+  const pool = new pg.Pool({ connectionString: connection.toString(), max: 1 });
+  const store = new PostgresStore(pool, 2);
   const spy = vi.spyOn(PostgresStore.prototype, "knnSearch");
   const holder = await pool.connect();
+  let held = true;
   try {
     const identity = {
       providerId: "fake",
       model: "fake",
-      dimensions: 1,
+      dimensions: 2,
       chunkTokens: 10,
       chunkOverlap: 0,
     };
-    const search = searchSemanticStrict(
-      {
-        store: store as unknown as IndexStore,
-        embeddingProvider: {
-          id: "fake",
-          model: "fake",
-          dimensions: 1,
-          async embedQuery() {
-            return [1];
+    const search = (queryTimeoutMs = 20) =>
+      searchSemanticStrict(
+        {
+          store: store as unknown as IndexStore,
+          embeddingProvider: {
+            id: "fake",
+            model: "fake",
+            dimensions: 2,
+            async embedQuery() {
+              return [1, 0];
+            },
+            async embedBatch() {
+              return [];
+            },
           },
-          async embedBatch() {
-            return [];
-          },
+          queryTimeoutMs,
+          knnSearch: (vector, limit, check) => store.searchSnapshot(vector, limit, identity, check),
         },
-        queryTimeoutMs: 20,
-        knnSearch: (vector, limit, check) => store.searchSnapshot(vector, limit, identity, check),
-      },
-      "query",
-      1,
-    );
-    await expect(search).rejects.toThrow("timed out");
+        "query",
+        1,
+      );
+    for (let round = 0; round < 3; round++) {
+      const results = await Promise.allSettled(Array.from({ length: 40 }, () => search()));
+      expect(results.every((result) => result.status === "rejected")).toBe(true);
+      const errors = results.map((result) =>
+        result.status === "rejected" ? String(result.reason) : "",
+      );
+      expect(errors.filter((error) => error.includes("timed out"))).toHaveLength(
+        round === 0 ? 4 : 0,
+      );
+      expect(errors.filter((error) => error.includes("capacity exhausted"))).toHaveLength(
+        round === 0 ? 36 : 40,
+      );
+      expect(pool.waitingCount).toBeLessThanOrEqual(4);
+    }
+    expect(pool.waitingCount).toBe(4);
     holder.release();
+    held = false;
     await pool.query("SELECT 1");
     expect(spy).not.toHaveBeenCalled();
+    expect(pool.waitingCount).toBe(0);
+    expect(await search(3000)).toMatchObject([{ sourceId: "one" }]);
+    expect(pool.idleCount).toBe(1);
   } finally {
+    if (held) holder.release();
     spy.mockRestore();
     await pool.end();
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    await admin.end();
   }
 });
 
