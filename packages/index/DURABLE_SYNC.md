@@ -1,9 +1,12 @@
-# Durable sync prototype
+# Opt-in durable sync
 
-This is not yet a production-ready migration for existing sources. In particular,
-the existing Sig and Paperless adapters do not implement these contracts, and
-the sidecar does not schedule recovery. Do not mix this prototype with older
-processes or direct store writers: they do not participate in its locks.
+Durable sync and add-only recovery are opt-in APIs; installing this package
+does not migrate an adapter or schedule recovery. Adapters and their hosts must
+explicitly implement and use the contracts below. Synthetic end-to-end tests
+have exercised local Sig and Paperless integration prototypes, not every
+deployed version. The Tri adapter has not been validated for this protocol.
+Do not mix this package with older processes or direct store writers: they do
+not participate in its locks.
 
 ## Add-only recovery
 
@@ -13,7 +16,8 @@ returns the value directly; PostgreSQL returns a promise. This read does not
 acquire the sync lock: a concurrent sync, deletion, or source update can occur
 before or after the read. The hash attests only to the last indexed version;
 it is neither an authorization check nor an atomic guarantee about a later
-source lookup or search result. Callers must enforce their own authorization.
+source lookup or search result. This library does not enforce per-caller
+authorization; callers must enforce their own authorization before disclosure.
 It does not check the handle's index identity; do not use it as evidence that
 the handle is current. Guarded writes and searches check identity. A search
 reads identity and vectors in one database snapshot, independent of the sync
@@ -32,14 +36,13 @@ and releases a connection, but it does not start a database query. Each index
 handle permits at most four queued PostgreSQL search connection acquisitions;
 requests that can use idle or new pool connections do not count toward this
 queue limit. When the pool is saturated, additional searches fail immediately
-instead of joining the queue. The bound includes expired waiters until they receive and release a connection,
-so new searches can be rejected while those waiters drain. Strict search
-rejects; legacy search returns `[]` and warns. If connection attempts never
+instead of joining the queue. The bound includes expired waiters until they
+receive and release a connection, so new searches can be rejected while those
+waiters drain. Strict search rejects; legacy search returns `[]` and warns. If connection attempts never
 settle, capacity remains exhausted until the pool recovers or is closed.
-Synchronous
-SQLite queries can block the event loop past the deadline
-and only reject after they return. Neither
-search method authorizes results or makes a hash check atomic with search.
+Synchronous SQLite queries can block the event loop past the deadline and only
+reject after they return. Neither search method authorizes results or makes a
+hash check atomic with search.
 
 Use this path when the source cannot authoritatively distinguish a deletion
 from an inaccessible item. Both index handles support:
@@ -53,9 +56,9 @@ await index.durableStatus(); // { pending, recovery: null | { phase, cursor } }
 
 `adapter.listAll(cursor)` yields `{ cursor, id }` in stable order after an
 exclusive opaque cursor. `adapter.getCurrent(id)` returns current
-`{ content, contentHash, modifiedAt }`, returns `undefined`, or throws. It does not need
-`resolveIndexId` or a change feed. Each scan checkpoint and queue insertion
-commit together. The add-only drain treats both an error and an absent result
+`{ content, contentHash, modifiedAt }`, returns `undefined`, or throws. It does
+not need `resolveIndexId` or a change feed. Each scan checkpoint and queue
+insertion commit together. The add-only drain treats both an error and an absent result
 as retryable failures; neither deletes a stored entry. No deletion sweep or
 reconciliation is performed by these methods. A running add-only scan cannot
 be resumed as a destructive scan, or vice versa.
@@ -99,15 +102,16 @@ skipping records at page boundaries. Lookups must throw on errors; `undefined`
 means authoritatively absent. Content and hash must describe the same version.
 IDs are strings or safe integers and must be unique after string conversion.
 
-Starting add-only recovery is idempotent while a sweep is active. Each recovery call
-enqueues at most `maxItemsPerSync` IDs; call until `complete`, then continue
+Starting add-only recovery is idempotent while a sweep is active. Each recovery
+call enqueues at most `maxItemsPerSync` IDs; call until `complete`, then continue
 calling `drainAddOnly` to drain retries. `drainAddOnly` requires only
 `getCurrent` and does not read the change feed; this permits recovery-only
 sources with periodic full sweeps.
 Completion describes the scan, not the queue. Repeated recovery sweeps are
 required to catch changes or late insertions missed during a previous scan.
 Existing index entries are not cleared by add-only recovery. Source changes
-racing a lookup can require a later sweep; this is eventual, not snapshot consistency.
+racing a lookup can require a later sweep; this is eventual, not snapshot
+consistency.
 
 If the change feed throws, `syncDurable` still attempts pending items and returns
 `feedError` with the error message and `reachedEnd: false`. Storage failures
@@ -124,18 +128,15 @@ to another 30 seconds for the database advisory lock. Neither limit bounds
 network or pool waits. Overlapping in-memory SQLite operations wait in order
 with a 30-second limit. A timed-out operation fails closed; a lost PostgreSQL
 lock session causes its work to fail rather than continue on another client.
-Adapter callbacks must not await another write
-operation on the same index: a reentrant operation cannot acquire the lock
-until its caller returns and will time out.
-These
-locks cover handle-level sync, recovery, reconcile, and identity initialization;
-they do not protect direct store access, older package versions, or other tools.
+Adapter callbacks must not await another write operation on the same index: a
+reentrant operation cannot acquire the lock until its caller returns and will
+time out. These locks cover handle-level sync, recovery, reconcile, and identity
+initialization; they do not protect direct store access, older package versions,
+or other tools.
 An open that times out or encounters an error returns `{ available: false, reason }`;
 callers should retry startup rather than remove locks, clear state, or treat the
-index as empty. Before release, stop all older writers and verify source adapter
-enumeration, scheduling, retry reporting, and authorization end to end. This
-prototype does not yet meet those integration requirements. CI runs
-semantic-release automatically on merge: **do not merge or publish until
-cross-package integration tests are complete and reviewed**.
+index as empty. Before upgrading a deployment, stop all older writers and
+verify its adapter's enumeration, scheduling, retry reporting, and authorization
+end to end. A package release alone does not enable these integrations.
 The legacy `sync()` API is not the durable protocol: its timestamp watermark
 can skip failed items and may fail to advance through large timestamp ties.
