@@ -1,12 +1,17 @@
 import type { EmbeddingProvider } from "@myceliumhq/embed";
 import type { IndexStore } from "./store.js";
-import type { SemanticMatch } from "./types.js";
+import type { ChunkHit, SemanticMatch } from "./types.js";
 
 export interface SearchDeps {
   store: IndexStore;
   embeddingProvider: EmbeddingProvider;
   queryTimeoutMs: number;
   logger?: { warn: (message: string) => void };
+  knnSearch?: (
+    vector: number[],
+    limit: number,
+    checkDeadline: () => void,
+  ) => ChunkHit[] | Promise<ChunkHit[]>;
 }
 
 // Oversample chunk-level KNN hits before collapsing to one row per source, so
@@ -27,7 +32,7 @@ export async function searchSemantic(
   if (!searchTerm) return [];
 
   try {
-    return await withTimeout(runQuery(deps, searchTerm, limit), deps.queryTimeoutMs);
+    return await searchSemanticStrict(deps, searchTerm, limit);
   } catch (err) {
     deps.logger?.warn(
       `@myceliumhq/index: query failed, falling back to lexical-only results: ${describeError(err)}`,
@@ -36,16 +41,41 @@ export async function searchSemantic(
   }
 }
 
+/** Rejects on embedding, index, or timeout errors; an empty search term returns no matches. */
+export function searchSemanticStrict(
+  deps: SearchDeps,
+  searchTerm: string | undefined,
+  limit: number,
+): Promise<SemanticMatch[]> {
+  if (!searchTerm) return Promise.resolve([]);
+  const start = performance.now();
+  let expired = false;
+  const checkDeadline = () => {
+    if (expired || performance.now() - start >= deps.queryTimeoutMs)
+      throw new Error(`semantic query timed out after ${deps.queryTimeoutMs}ms`);
+  };
+  return withTimeout(
+    runQuery(deps, searchTerm, limit, checkDeadline),
+    deps.queryTimeoutMs,
+    start,
+    () => {
+      expired = true;
+    },
+  );
+}
+
 async function runQuery(
   deps: SearchDeps,
   searchTerm: string,
   limit: number,
+  checkDeadline: () => void,
 ): Promise<SemanticMatch[]> {
   const queryEmbedding = await deps.embeddingProvider.embedQuery(searchTerm);
-  const hits = await deps.store.knnSearch(
-    queryEmbedding,
-    Math.max(limit, 1) * CANDIDATE_OVERSAMPLE,
-  );
+  checkDeadline();
+  const count = Math.max(limit, 1) * CANDIDATE_OVERSAMPLE;
+  const hits = await (deps.knnSearch
+    ? deps.knnSearch(queryEmbedding, count, checkDeadline)
+    : deps.store.knnSearch(queryEmbedding, count));
 
   const bestPerSource = new Map<
     string,
@@ -75,14 +105,24 @@ async function runQuery(
     .slice(0, limit);
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  start: number,
+  expire: () => void,
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`semantic query timed out after ${ms}ms`)), ms);
+    const timeout = () => new Error(`semantic query timed out after ${ms}ms`);
+    const timer = setTimeout(() => {
+      expire();
+      reject(timeout());
+    }, ms);
     timer.unref?.();
     promise.then(
       (value) => {
         clearTimeout(timer);
-        resolve(value);
+        if (performance.now() - start >= ms) reject(timeout());
+        else resolve(value);
       },
       (err) => {
         clearTimeout(timer);

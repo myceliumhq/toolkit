@@ -16,7 +16,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "DURABLE_SYNC.md"
   ],
   "scripts": {
     "build": "tsc -b",

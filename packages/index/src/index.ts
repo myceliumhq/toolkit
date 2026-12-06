@@ -1,9 +1,16 @@
 import type { EmbeddingProvider } from "@myceliumhq/embed";
+import {
+  type AddOnlyRecoveryAdapter,
+  type RecoveryAdapter,
+  runAddOnlyRecovery,
+  runRecovery,
+} from "./durable-recovery.js";
+import { type DurableSourceAdapter, runDurableSync } from "./durable-sync.js";
 import { type ReconcileSummary, runReconcile } from "./reconcile.js";
-import { searchSemantic } from "./search.js";
+import { searchSemantic, searchSemanticStrict } from "./search.js";
 import { type OpenStoreResult, SemanticIndexStore } from "./store.js";
 import { runIncrementalSync, type SyncLogger, type SyncSummary } from "./sync.js";
-import { type IndexIdentity, identitiesMatch, type SemanticMatch } from "./types.js";
+import { identitiesMatch, identityFromConfig, type SemanticMatch } from "./types.js";
 
 // Entity-shape differences between source systems (paperless documents,
 // trilium notes, ...) live behind this adapter; everything else here is source-agnostic.
@@ -86,47 +93,128 @@ export async function openSemanticIndex(config: SemanticIndexConfig): Promise<Se
   if (!opened.available) return { available: false, reason: opened.reason };
 
   const { store } = opened;
-  const wantedIdentity: IndexIdentity = {
-    providerId: config.embeddingProvider.id,
-    model: config.embeddingProvider.model,
-    dimensions: config.embeddingProvider.dimensions,
-    chunkTokens: config.chunkTokens,
-    chunkOverlap: config.chunkOverlap,
-  };
-  const storedIdentity = store.getIdentity();
-  if (!storedIdentity || !identitiesMatch(storedIdentity, wantedIdentity)) {
-    store.rebuild(wantedIdentity);
+  const wantedIdentity = identityFromConfig(config);
+  try {
+    await store.withSyncLock(async () => {
+      const storedIdentity = store.getIdentity();
+      if (!storedIdentity || !identitiesMatch(storedIdentity, wantedIdentity))
+        store.rebuild(wantedIdentity);
+    });
+  } catch (error) {
+    store.close();
+    return { available: false, reason: error instanceof Error ? error.message : String(error) };
   }
 
   return { available: true, index: new SemanticIndex(store, config) };
 }
 
 export class SemanticIndex {
+  private readonly identity;
   constructor(
     private readonly store: SemanticIndexStore,
     private readonly config: SemanticIndexConfig,
-  ) {}
+  ) {
+    this.identity = identityFromConfig(config);
+  }
+
+  private withIdentity<T>(fn: () => Promise<T>): Promise<T> {
+    return this.store.withSyncLock(async () => {
+      const current = this.store.getIdentity();
+      if (
+        !current ||
+        !identitiesMatch(current, this.identity) ||
+        !identitiesMatch(identityFromConfig(this.config), this.identity)
+      )
+        throw new Error("@myceliumhq/index: stale index identity; reopen the index");
+      return fn();
+    });
+  }
+
+  private searchSnapshot(vector: number[], limit: number, checkDeadline: () => void) {
+    if (!identitiesMatch(identityFromConfig(this.config), this.identity))
+      throw new Error("@myceliumhq/index: stale index identity; reopen the index");
+    return this.store.searchSnapshot(vector, limit, this.identity, checkDeadline);
+  }
 
   sync<TId extends string | number>(
     adapter: SourceAdapter<TId>,
     logger?: SyncLogger,
   ): Promise<SyncSummary> {
-    return runIncrementalSync({
-      adapter,
-      store: this.store,
-      embeddingProvider: this.config.embeddingProvider,
-      chunkTokens: this.config.chunkTokens,
-      chunkOverlap: this.config.chunkOverlap,
-      maxItemsPerSync: this.config.maxItemsPerSync,
-      embedConcurrency: this.config.embedConcurrency,
+    return this.withIdentity(() =>
+      runIncrementalSync({
+        adapter,
+        store: this.store,
+        embeddingProvider: this.config.embeddingProvider,
+        chunkTokens: this.config.chunkTokens,
+        chunkOverlap: this.config.chunkOverlap,
+        maxItemsPerSync: this.config.maxItemsPerSync,
+        embedConcurrency: this.config.embedConcurrency,
+        logger,
+      }),
+    );
+  }
+
+  syncDurable<TId extends string | number>(
+    adapter: DurableSourceAdapter<TId>,
+    logger?: SyncLogger,
+  ) {
+    return this.withIdentity(() =>
+      runDurableSync({ adapter, state: this.store, store: this.store, ...this.config, logger }),
+    );
+  }
+
+  drainDurable<TId extends string | number>(
+    adapter: Pick<DurableSourceAdapter<TId>, "getCurrent">,
+    logger?: SyncLogger,
+  ) {
+    return this.syncDurable(
+      { getCurrent: (id: TId) => adapter.getCurrent(id), async *listChanges() {} },
       logger,
-    });
+    );
+  }
+
+  startDurableRecovery() {
+    return Promise.reject(new Error("destructive durable recovery is disabled"));
+  }
+
+  startAddOnlyRecovery() {
+    return this.withIdentity(() => this.store.startRecovery("add-only"));
+  }
+
+  recoverAddOnly<TId extends string | number>(adapter: AddOnlyRecoveryAdapter<TId>) {
+    return this.withIdentity(() =>
+      runAddOnlyRecovery(adapter, this.store, this.config.maxItemsPerSync),
+    );
+  }
+
+  drainAddOnly<TId extends string | number>(
+    adapter: Pick<DurableSourceAdapter<TId>, "getCurrent">,
+    logger?: SyncLogger,
+  ) {
+    return this.drainDurable(
+      {
+        async getCurrent(id: TId) {
+          const current = await adapter.getCurrent(id);
+          if (!current) throw new Error("add-only lookup did not return an item");
+          return current;
+        },
+      },
+      logger,
+    );
+  }
+
+  durableStatus() {
+    return this.store.durableStatus();
+  }
+
+  recoverDurable<TId extends string | number>(adapter: RecoveryAdapter<TId>) {
+    return this.withIdentity(() => runRecovery(adapter, this.store, this.config.maxItemsPerSync));
   }
 
   // Deletion backstop -- see reconcile.ts's own doc comment. A no-op
   // (`supported: false`) if the adapter has no listAllIds.
   reconcile<TId extends string | number>(adapter: SourceAdapter<TId>): Promise<ReconcileSummary> {
-    return runReconcile(adapter, this.store);
+    return this.withIdentity(() => runReconcile(adapter, this.store));
   }
 
   search(
@@ -137,9 +225,25 @@ export class SemanticIndex {
     return searchSemantic(
       {
         store: this.store,
+        knnSearch: (vector, count, checkDeadline) =>
+          this.searchSnapshot(vector, count, checkDeadline),
         embeddingProvider: this.config.embeddingProvider,
         queryTimeoutMs: this.config.queryTimeoutMs,
         logger,
+      },
+      searchTerm,
+      limit,
+    );
+  }
+
+  searchStrict(searchTerm: string | undefined, limit: number): Promise<SemanticMatch[]> {
+    return searchSemanticStrict(
+      {
+        store: this.store,
+        knnSearch: (vector, count, checkDeadline) =>
+          this.searchSnapshot(vector, count, checkDeadline),
+        embeddingProvider: this.config.embeddingProvider,
+        queryTimeoutMs: this.config.queryTimeoutMs,
       },
       searchTerm,
       limit,
@@ -150,19 +254,26 @@ export class SemanticIndex {
     return this.store.sourceCount();
   }
 
+  /** Last committed indexed hash, or undefined if absent; not an authorization or atomic freshness check. */
+  getSourceContentHash(sourceId: string): string | undefined {
+    return this.store.getSourceContentHash(sourceId);
+  }
+
   close(): void {
     this.store.close();
   }
 }
 
 export { type Chunk, type ChunkOptions, chunkText } from "./chunking.js";
+export type { AddOnlyRecoveryAdapter, RecoveryAdapter } from "./durable-recovery.js";
+export type { DurableSourceAdapter } from "./durable-sync.js";
 export {
   openPostgresSemanticIndex,
   PostgresSemanticIndex,
   type PostgresSemanticIndexConfig,
 } from "./postgres.js";
 export { type ReconcileSummary, runReconcile } from "./reconcile.js";
-export { type SearchDeps, searchSemantic } from "./search.js";
+export { type SearchDeps, searchSemantic, searchSemanticStrict } from "./search.js";
 export { type OpenStoreResult, SemanticIndexStore } from "./store.js";
 export {
   type RunSyncParams,

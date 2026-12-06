@@ -1,7 +1,8 @@
 import path from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
+import { LocalSyncLock, withSqliteSyncLock } from "./durable-lock.js";
 import { ensureDir, loadSqliteVecExtension, requireNodeSqlite } from "./host.js";
-import type { ChunkHit, IndexIdentity, UpsertChunk } from "./types.js";
+import { type ChunkHit, type IndexIdentity, identitiesMatch, type UpsertChunk } from "./types.js";
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS semantic_index_meta (
@@ -35,6 +36,9 @@ CREATE TABLE IF NOT EXISTS semantic_sync_state (
   watermark TEXT,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS semantic_durable_cursor (id INTEGER PRIMARY KEY CHECK (id = 1), cursor TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS semantic_durable_queue (seq INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS semantic_recovery (id INTEGER PRIMARY KEY CHECK (id = 1), phase TEXT NOT NULL, cursor TEXT);
 `;
 
 const VEC_TABLE = "semantic_chunks_vec";
@@ -67,7 +71,16 @@ export type IndexStore = {
 // Vector-only — the source system's own lexical search supplies the other
 // leg of a hybrid query one level up (see reciprocalRankFusion).
 export class SemanticIndexStore {
-  private constructor(private readonly db: DatabaseSyncType) {}
+  private readonly localLock = new LocalSyncLock();
+  private constructor(
+    private readonly db: DatabaseSyncType,
+    private readonly indexPath: string,
+  ) {}
+
+  async withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.indexPath !== ":memory:") return withSqliteSyncLock(this.indexPath, fn);
+    return this.localLock.run(fn);
+  }
 
   // Never throws — any failure resolves to `{ available: false, reason }` so
   // callers can fail open to lexical-only search instead of crashing.
@@ -91,8 +104,8 @@ export class SemanticIndexStore {
         db.close();
         return { available: false, reason: vecResult.error };
       }
-      const store = new SemanticIndexStore(db);
-      store.ensureSchema(dimensions);
+      const store = new SemanticIndexStore(db, indexPath);
+      await store.withSyncLock(async () => store.ensureSchema(dimensions));
       return { available: true, store };
     } catch (err) {
       try {
@@ -163,12 +176,17 @@ export class SemanticIndexStore {
   // index is always fully derivable from — is the only safe option.
   rebuild(identity: IndexIdentity): void {
     assertValidDimensions(identity.dimensions);
-    this.db.exec(`DROP TABLE IF EXISTS ${VEC_TABLE}`);
-    this.db.exec("DELETE FROM semantic_chunks");
-    this.db.exec("DELETE FROM semantic_sources");
-    this.db.exec("DELETE FROM semantic_sync_state");
-    this.ensureSchema(identity.dimensions);
-    this.setIdentity(identity);
+    this.withTransaction(() => {
+      this.db.exec(`DROP TABLE IF EXISTS ${VEC_TABLE}`);
+      this.db.exec("DELETE FROM semantic_chunks");
+      this.db.exec("DELETE FROM semantic_sources");
+      this.db.exec("DELETE FROM semantic_sync_state");
+      this.db.exec(
+        "DELETE FROM semantic_durable_cursor; DELETE FROM semantic_durable_queue; DELETE FROM semantic_recovery",
+      );
+      this.ensureSchema(identity.dimensions);
+      this.setIdentity(identity);
+    });
   }
 
   getSourceContentHash(sourceId: string): string | undefined {
@@ -231,6 +249,118 @@ export class SemanticIndexStore {
     this.db.prepare("DELETE FROM semantic_chunks WHERE source_id = ?").run(sourceId);
   }
 
+  async getCursor(): Promise<string | undefined> {
+    const row = this.db.prepare("SELECT cursor FROM semantic_durable_cursor WHERE id = 1").get() as
+      | { cursor: string }
+      | undefined;
+    return row?.cursor;
+  }
+
+  async checkpoint(cursor: string, id: string): Promise<void> {
+    this.withTransaction(() => {
+      this.db
+        .prepare(
+          "INSERT INTO semantic_durable_queue (item_id) VALUES (?) ON CONFLICT(item_id) DO NOTHING",
+        )
+        .run(id);
+      this.db
+        .prepare(
+          "INSERT INTO semantic_durable_cursor VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET cursor = excluded.cursor",
+        )
+        .run(cursor);
+    });
+  }
+
+  async pending(limit: number): Promise<string[]> {
+    const rows = this.db
+      .prepare("SELECT item_id FROM semantic_durable_queue ORDER BY seq LIMIT ?")
+      .all(limit) as { item_id: string }[];
+    return rows.map((row) => row.item_id);
+  }
+
+  async remove(id: string): Promise<void> {
+    this.db.prepare("DELETE FROM semantic_durable_queue WHERE item_id = ?").run(id);
+  }
+
+  async defer(id: string): Promise<void> {
+    this.withTransaction(() => {
+      this.db.prepare("DELETE FROM semantic_durable_queue WHERE item_id = ?").run(id);
+      this.db.prepare("INSERT INTO semantic_durable_queue (item_id) VALUES (?)").run(id);
+    });
+  }
+
+  async startRecovery(phase: "source" | "add-only" = "source"): Promise<void> {
+    const active = await this.getRecovery();
+    if (active && (active.phase === "add-only") !== (phase === "add-only")) {
+      throw new Error("another recovery mode is active");
+    }
+    this.db
+      .prepare("INSERT INTO semantic_recovery VALUES (1, ?, NULL) ON CONFLICT(id) DO NOTHING")
+      .run(phase);
+  }
+
+  async getRecovery(): Promise<
+    { phase: "source" | "index" | "add-only"; cursor: string | undefined } | undefined
+  > {
+    const row = this.db.prepare("SELECT phase, cursor FROM semantic_recovery WHERE id = 1").get() as
+      | { phase: "source" | "index" | "add-only"; cursor: string | null }
+      | undefined;
+    return row && { phase: row.phase, cursor: row.cursor ?? undefined };
+  }
+
+  async recoveryEnqueue(
+    phase: "source" | "index" | "add-only",
+    cursor: string,
+    id: string,
+  ): Promise<void> {
+    this.withTransaction(() => {
+      this.db
+        .prepare(
+          "INSERT INTO semantic_durable_queue (item_id) VALUES (?) ON CONFLICT(item_id) DO NOTHING",
+        )
+        .run(id);
+      this.db
+        .prepare("UPDATE semantic_recovery SET phase = ?, cursor = ? WHERE id = 1")
+        .run(phase, cursor);
+    });
+  }
+
+  async durableStatus() {
+    const row = this.db
+      .prepare(
+        "SELECT (SELECT COUNT(*) FROM semantic_durable_queue) AS pending, (SELECT phase FROM semantic_recovery WHERE id = 1) AS phase, (SELECT cursor FROM semantic_recovery WHERE id = 1) AS cursor",
+      )
+      .get() as {
+      pending: number;
+      phase: "source" | "index" | "add-only" | null;
+      cursor: string | null;
+    };
+    return {
+      pending: row.pending,
+      recovery: row.phase === null ? null : { phase: row.phase, cursor: row.cursor },
+    };
+  }
+
+  async recoveryAdvance(
+    phase: "source" | "index" | "done",
+    cursor: string | undefined,
+  ): Promise<void> {
+    if (phase === "done") this.db.prepare("DELETE FROM semantic_recovery WHERE id = 1").run();
+    else
+      this.db
+        .prepare("UPDATE semantic_recovery SET phase = ?, cursor = ? WHERE id = 1")
+        .run(phase, cursor ?? null);
+  }
+
+  async indexIdsAfter(cursor: string | undefined, limit: number): Promise<string[]> {
+    const rows = this.db
+      .prepare(
+        "SELECT source_id FROM semantic_sources WHERE (? IS NULL OR source_id > ? COLLATE BINARY) ORDER BY source_id COLLATE BINARY LIMIT ?",
+      )
+      .all(cursor ?? null, cursor ?? null, limit) as { source_id: string }[];
+    return rows.map((row) => row.source_id);
+  }
+
   getSyncWatermark(): string | undefined {
     const row = this.db.prepare("SELECT watermark FROM semantic_sync_state WHERE id = 1").get() as
       | { watermark: string | null }
@@ -280,6 +410,28 @@ export class SemanticIndexStore {
       text: row.text,
       score: 1 - row.dist,
     }));
+  }
+
+  searchSnapshot(
+    vector: number[],
+    limit: number,
+    identity: IndexIdentity,
+    checkDeadline: () => void,
+  ): ChunkHit[] {
+    checkDeadline();
+    this.db.exec("BEGIN");
+    try {
+      const current = this.getIdentity();
+      if (!current || !identitiesMatch(current, identity))
+        throw new Error("@myceliumhq/index: stale index identity; reopen the index");
+      checkDeadline();
+      const hits = this.knnSearch(vector, limit);
+      this.db.exec("COMMIT");
+      return hits;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   sourceCount(): number {
