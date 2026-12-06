@@ -8,6 +8,88 @@ import type { IndexStore } from "./store.js";
 
 const url = process.env.TEST_POSTGRES_URL;
 
+test("PostgreSQL serves a healthy burst larger than the queue limit", { skip: !url }, async () => {
+  const admin = new pg.Pool({ connectionString: url });
+  const schema = `burst_${randomUUID().replaceAll("-", "")}`;
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  await admin.query(
+    `CREATE TABLE ${schema}.semantic_index_meta (id integer primary key, provider_id text, model text, dimensions integer, chunk_tokens integer, chunk_overlap integer)`,
+  );
+  await admin.query(
+    `INSERT INTO ${schema}.semantic_index_meta VALUES (1, 'fake', 'fake', 2, 10, 0)`,
+  );
+  await admin.query(
+    `CREATE TABLE ${schema}.semantic_chunks (id text, source_id text, start_line integer, end_line integer, text text, embedding vector(2))`,
+  );
+  await admin.query(
+    `INSERT INTO ${schema}.semantic_chunks VALUES ('one:1-1', 'one', 1, 1, 'hello', '[1,0]')`,
+  );
+  const connection = new URL(url as string);
+  connection.searchParams.set("options", `-csearch_path=${schema},public`);
+  const pool = new pg.Pool({ connectionString: connection.toString(), max: 8 });
+  const store = new PostgresStore(pool, 2);
+  const identity = {
+    providerId: "fake",
+    model: "fake",
+    dimensions: 2,
+    chunkTokens: 10,
+    chunkOverlap: 0,
+  };
+  let release!: () => void;
+  let ready!: () => void;
+  let active = 0;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const allReady = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const original = PostgresStore.prototype.knnSearch;
+  const spy = vi.spyOn(PostgresStore.prototype, "knnSearch").mockImplementation(async function (
+    this: PostgresStore,
+    vector,
+    limit,
+  ) {
+    if (++active === 8) ready();
+    await gate;
+    return original.call(this, vector, limit);
+  });
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const results = Promise.allSettled(
+      Array.from({ length: 8 }, () => store.searchSnapshot([1, 0], 1, identity, () => {})),
+    );
+    await Promise.race([
+      allReady,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(
+          () => reject(new Error("burst did not reach eight concurrent searches")),
+          3000,
+        );
+      }),
+    ]);
+    release();
+    for (const result of await results) {
+      expect(result.status).toBe("fulfilled");
+      if (result.status === "fulfilled") expect(result.value).toMatchObject([{ sourceId: "one" }]);
+    }
+    expect(pool.waitingCount).toBe(0);
+    expect(pool.idleCount).toBe(8);
+    const warmResults = await Promise.all(
+      Array.from({ length: 8 }, () => store.searchSnapshot([1, 0], 1, identity, () => {})),
+    );
+    expect(warmResults).toHaveLength(8);
+    expect(pool.idleCount).toBe(8);
+  } finally {
+    clearTimeout(timeout);
+    release();
+    spy.mockRestore();
+    await pool.end();
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    await admin.end();
+  }
+});
+
 test("PostgreSQL bounds expired pool waiters and recovers after saturation", {
   skip: !url,
 }, async () => {

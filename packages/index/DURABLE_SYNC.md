@@ -29,9 +29,10 @@ those errors. A timed-out embedding or pool waiter cannot start a vector query
 later, but the timeout cannot cancel embedding or a database query already in
 flight. A timed-out PostgreSQL pool waiter can remain queued until it receives
 and releases a connection, but it does not start a database query. Each index
-handle permits at most four pending PostgreSQL search connection acquisitions;
-additional searches fail immediately instead of joining the pool queue. The
-bound includes expired waiters until they receive and release a connection,
+handle permits at most four queued PostgreSQL search connection acquisitions;
+requests that can use idle or new pool connections do not count toward this
+queue limit. When the pool is saturated, additional searches fail immediately
+instead of joining the queue. The bound includes expired waiters until they receive and release a connection,
 so new searches can be rejected while those waiters drain. Strict search
 rejects; legacy search returns `[]` and warns. If connection attempts never
 settle, capacity remains exhausted until the pool recovers or is closed.

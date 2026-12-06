@@ -32,11 +32,11 @@ CREATE TABLE IF NOT EXISTS semantic_durable_queue (seq bigserial PRIMARY KEY, it
 CREATE TABLE IF NOT EXISTS semantic_recovery (id integer PRIMARY KEY CHECK (id = 1), phase text NOT NULL, cursor text);
 `;
 
-const MAX_PENDING_SEARCH_CONNECTIONS = 4;
+const MAX_QUEUED_SEARCH_CONNECTIONS = 4;
 
 export class PostgresStore implements IndexStore {
   private readonly localLock = new LocalSyncLock();
-  private pendingSearchConnections = 0;
+  private queuedSearchConnections = 0;
   constructor(
     private readonly pool: pg.Pool,
     private readonly dimensions: number,
@@ -384,15 +384,23 @@ export class PostgresStore implements IndexStore {
     checkDeadline: () => void,
   ): Promise<ChunkHit[]> {
     checkDeadline();
-    if (this.pendingSearchConnections >= MAX_PENDING_SEARCH_CONNECTIONS) {
+    // pg-pool reserves new clients synchronously but hands out idle clients on
+    // the next tick, so account for already queued requests as well as idle.
+    const available =
+      this.pool.idleCount +
+      (this.pool.options.max ?? 10) -
+      this.pool.totalCount -
+      this.pool.waitingCount;
+    const queued = available <= 0;
+    if (queued && this.queuedSearchConnections >= MAX_QUEUED_SEARCH_CONNECTIONS) {
       throw new Error("@myceliumhq/index: search connection capacity exhausted");
     }
-    this.pendingSearchConnections++;
+    if (queued) this.queuedSearchConnections++;
     let client: pg.PoolClient;
     try {
       client = await this.pool.connect();
     } finally {
-      this.pendingSearchConnections--;
+      if (queued) this.queuedSearchConnections--;
     }
     let begun = false;
     try {
