@@ -89,6 +89,183 @@ async function open(config: Partial<Parameters<typeof openSemanticIndex>[0]> = {
 }
 
 describe("openSemanticIndex + sync + search (real sqlite-vec)", () => {
+  test.each([":memory:", "file"])(
+    "overlapping legacy sync and reconcile wait on %s",
+    async (kind) => {
+      const dir = mkdtempSync(path.join(tmpdir(), "legacy-wait-"));
+      const index = await open({ dbPath: kind === "file" ? path.join(dir, "index.db") : kind });
+      let entered!: () => void;
+      let release!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const adapter: SourceAdapter<string> = {
+        name: "fake",
+        async *listChanged() {
+          yield { id: "one", contentHash: "hash", modifiedAt: "tied" };
+        },
+        async fetchContent() {
+          entered();
+          await blocked;
+          return "hello";
+        },
+        async *listAllIds() {
+          yield "one";
+        },
+      };
+      try {
+        const first = index.sync(adapter);
+        await started;
+        const second = index.sync(adapter);
+        const reconcile = index.reconcile(adapter);
+        release();
+        expect((await first).processed).toBe(1);
+        expect((await second).skippedUnchanged).toBe(1);
+        expect((await reconcile).deleted).toBe(0);
+        expect(index.sourceCount()).toBe(1);
+      } finally {
+        release();
+        openHandles.splice(openHandles.indexOf(index), 1);
+        index.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+  test("strict SQLite search propagates embedding, timeout and index failures", async () => {
+    const provider = fakeEmbeddingProvider();
+    const index = await open({ embeddingProvider: provider, queryTimeoutMs: 10 });
+    await index.sync(fakeAdapter([{ id: 1, contentHash: "h", modifiedAt: "t", content: "hello" }]));
+    expect(await index.searchStrict("hello", 5)).toHaveLength(1);
+    provider.embedQuery = async () => {
+      throw new Error("embedding offline");
+    };
+    await expect(index.searchStrict("hello", 5)).rejects.toThrow("embedding offline");
+    const warnings: string[] = [];
+    expect(await index.search("hello", 5, { warn: (message) => warnings.push(message) })).toEqual(
+      [],
+    );
+    expect(warnings).toHaveLength(1);
+    provider.embedQuery = () => new Promise<number[]>(() => {});
+    await expect(index.searchStrict("hello", 5)).rejects.toThrow("timed out");
+    provider.embedQuery = async () => [1, 0, 0, 0];
+    openHandles.splice(openHandles.indexOf(index), 1);
+    index.close();
+    await expect(index.searchStrict("hello", 5)).rejects.toThrow();
+  });
+  test("add-only recovery resumes and never deletes on an ambiguous lookup", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "add-only-public-"));
+    const file = path.join(dir, "index.db");
+    let index = await open({ dbPath: file, maxItemsPerSync: 1 });
+    const adapter = {
+      async *listAll(cursor: string | undefined) {
+        for (const id of [1, 2]) if (id > Number(cursor ?? 0)) yield { cursor: String(id), id };
+      },
+      async getCurrent(id: number) {
+        if (id === 1) return undefined;
+        return { content: "new", contentHash: "new", modifiedAt: "tied" };
+      },
+    };
+    try {
+      await index.sync(
+        fakeAdapter([{ id: 1, content: "old", contentHash: "old", modifiedAt: "tied" }]),
+      );
+      await index.startAddOnlyRecovery();
+      await expect(index.startDurableRecovery()).rejects.toThrow("disabled");
+      expect(await index.recoverAddOnly(adapter)).toEqual({ checked: 1, complete: false });
+      expect(await index.durableStatus()).toEqual({
+        pending: 1,
+        recovery: { phase: "add-only", cursor: "1" },
+      });
+      openHandles.splice(openHandles.indexOf(index), 1);
+      index.close();
+      index = await open({ dbPath: file, maxItemsPerSync: 1 });
+      expect(await index.recoverAddOnly(adapter)).toEqual({ checked: 1, complete: false });
+      expect(await index.recoverAddOnly(adapter)).toEqual({ checked: 0, complete: true });
+      expect(await index.durableStatus()).toEqual({ pending: 2, recovery: null });
+      expect((await index.drainAddOnly(adapter)).failed).toBe(1);
+      expect(index.sourceCount()).toBe(1);
+      expect((await index.drainAddOnly(adapter)).processed).toBe(1);
+      expect(await index.durableStatus()).toEqual({ pending: 1, recovery: null });
+      expect(index.sourceCount()).toBe(2);
+      expect(
+        (
+          await index.drainAddOnly({
+            async getCurrent(_id: number) {
+              throw new Error("404 ambiguous");
+            },
+          })
+        ).failed,
+      ).toBe(1);
+      expect(await index.durableStatus()).toEqual({ pending: 1, recovery: null });
+      expect(await index.search("old", 5)).toEqual(
+        expect.arrayContaining([expect.objectContaining({ sourceId: "1" })]),
+      );
+    } finally {
+      openHandles.splice(openHandles.indexOf(index), 1);
+      index.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  test("durable handle serializes across handles and performs bounded recovery", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "durable-public-"));
+    const file = path.join(dir, "index.db");
+    const first = await open({ dbPath: file, maxItemsPerSync: 1 });
+    const second = await open({ dbPath: file, maxItemsPerSync: 1 });
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const adapter = {
+      async *listChanges(cursor: string | undefined) {
+        if (!cursor) yield { cursor: "1", id: 1 };
+      },
+      async getCurrent(_id: number) {
+        entered();
+        await blocked;
+        return { content: "hello", contentHash: "h", modifiedAt: "tied" };
+      },
+      async *listAll(cursor: string | undefined) {
+        if (!cursor) yield { cursor: "1", id: 1 };
+      },
+      async resolveIndexId(id: string) {
+        return id === "1" ? 1 : undefined;
+      },
+    };
+    try {
+      const running = first.syncDurable(adapter);
+      await started;
+      expect(second.getSourceContentHash("1")).toBeUndefined();
+      const competing = second.syncDurable(adapter);
+      const reopening = open({ dbPath: file, maxItemsPerSync: 1 });
+      release();
+      expect((await running).processed).toBe(1);
+      await competing;
+      const third = await reopening;
+      openHandles.splice(openHandles.indexOf(third), 1);
+      third.close();
+      expect(second.getSourceContentHash("1")).toBe("h");
+      await second.startAddOnlyRecovery();
+      for (let i = 0; i < 5; i++) {
+        if ((await second.recoverAddOnly(adapter)).complete) break;
+      }
+      expect((await second.drainDurable(adapter)).processed).toBe(1);
+      expect(first.sourceCount()).toBe(1);
+    } finally {
+      release();
+      for (const handle of [first, second]) {
+        openHandles.splice(openHandles.indexOf(handle), 1);
+        handle.close();
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   test("syncs sources and finds the most relevant one by search term", async () => {
     const index = await open();
     const adapter = fakeAdapter([
@@ -143,7 +320,9 @@ describe("openSemanticIndex + sync + search (real sqlite-vec)", () => {
       { id: 1, contentHash: "h1", modifiedAt: "2026-01-01T00:00:00Z", content: "version one" },
     ];
     const adapter = fakeAdapter(items);
+    expect(index.getSourceContentHash("1")).toBeUndefined();
     await index.sync(adapter);
+    expect(index.getSourceContentHash("1")).toBe("h1");
 
     const [item] = items;
     if (!item) throw new Error("test setup: expected one item");
@@ -153,6 +332,8 @@ describe("openSemanticIndex + sync + search (real sqlite-vec)", () => {
     const second = await index.sync(adapter);
     expect(second.processed).toBe(1);
     expect(second.skippedUnchanged).toBe(0);
+    expect(index.getSourceContentHash("1")).toBe("h2");
+    expect(index.getSourceContentHash("missing")).toBeUndefined();
   });
 
   test("reconcile is a no-op when the adapter has no listAllIds", async () => {
@@ -182,6 +363,7 @@ describe("openSemanticIndex + sync + search (real sqlite-vec)", () => {
     const result = await index.reconcile(adapter);
     expect(result).toEqual({ supported: true, checked: 1, deleted: 1 });
     expect(index.sourceCount()).toBe(1);
+    expect(index.getSourceContentHash("2")).toBeUndefined();
 
     expect(await index.search("keep", 5)).not.toEqual([]);
   });
