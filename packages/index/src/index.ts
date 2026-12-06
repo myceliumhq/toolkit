@@ -8,7 +8,7 @@ import {
 import { type DurableSourceAdapter, runDurableSync } from "./durable-sync.js";
 import { type ReconcileSummary, runReconcile } from "./reconcile.js";
 import { searchSemantic, searchSemanticStrict } from "./search.js";
-import { type IndexStore, type OpenStoreResult, SemanticIndexStore } from "./store.js";
+import { type OpenStoreResult, SemanticIndexStore } from "./store.js";
 import { runIncrementalSync, type SyncLogger, type SyncSummary } from "./sync.js";
 import { identitiesMatch, identityFromConfig, type SemanticMatch } from "./types.js";
 
@@ -130,11 +130,10 @@ export class SemanticIndex {
     });
   }
 
-  private searchStore(): IndexStore {
-    return {
-      knnSearch: (vector: number[], limit: number) =>
-        this.withIdentity(async () => this.store.knnSearch(vector, limit)),
-    } as IndexStore;
+  private searchSnapshot(vector: number[], limit: number, checkDeadline: () => void) {
+    if (!identitiesMatch(identityFromConfig(this.config), this.identity))
+      throw new Error("@myceliumhq/index: stale index identity; reopen the index");
+    return this.store.searchSnapshot(vector, limit, this.identity, checkDeadline);
   }
 
   sync<TId extends string | number>(
@@ -225,7 +224,9 @@ export class SemanticIndex {
   ): Promise<SemanticMatch[]> {
     return searchSemantic(
       {
-        store: this.searchStore(),
+        store: this.store,
+        knnSearch: (vector, count, checkDeadline) =>
+          this.searchSnapshot(vector, count, checkDeadline),
         embeddingProvider: this.config.embeddingProvider,
         queryTimeoutMs: this.config.queryTimeoutMs,
         logger,
@@ -238,7 +239,9 @@ export class SemanticIndex {
   searchStrict(searchTerm: string | undefined, limit: number): Promise<SemanticMatch[]> {
     return searchSemanticStrict(
       {
-        store: this.searchStore(),
+        store: this.store,
+        knnSearch: (vector, count, checkDeadline) =>
+          this.searchSnapshot(vector, count, checkDeadline),
         embeddingProvider: this.config.embeddingProvider,
         queryTimeoutMs: this.config.queryTimeoutMs,
       },

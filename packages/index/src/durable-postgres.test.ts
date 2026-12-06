@@ -1,10 +1,57 @@
 import { randomUUID } from "node:crypto";
 import pg from "pg";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { withPostgresSyncLock } from "./durable-lock.js";
 import { PostgresStore } from "./postgres.js";
+import { searchSemanticStrict } from "./search.js";
+import type { IndexStore } from "./store.js";
 
 const url = process.env.TEST_POSTGRES_URL;
+
+test("PostgreSQL pool waiter never runs a vector query after search timeout", {
+  skip: !url,
+}, async () => {
+  const pool = new pg.Pool({ connectionString: url, max: 1 });
+  const store = new PostgresStore(pool, 1);
+  const spy = vi.spyOn(PostgresStore.prototype, "knnSearch");
+  const holder = await pool.connect();
+  try {
+    const identity = {
+      providerId: "fake",
+      model: "fake",
+      dimensions: 1,
+      chunkTokens: 10,
+      chunkOverlap: 0,
+    };
+    const search = searchSemanticStrict(
+      {
+        store: store as unknown as IndexStore,
+        embeddingProvider: {
+          id: "fake",
+          model: "fake",
+          dimensions: 1,
+          async embedQuery() {
+            return [1];
+          },
+          async embedBatch() {
+            return [];
+          },
+        },
+        queryTimeoutMs: 20,
+        knnSearch: (vector, limit, check) => store.searchSnapshot(vector, limit, identity, check),
+      },
+      "query",
+      1,
+    );
+    await expect(search).rejects.toThrow("timed out");
+    holder.release();
+    await pool.query("SELECT 1");
+    expect(spy).not.toHaveBeenCalled();
+  } finally {
+    spy.mockRestore();
+    await pool.end();
+  }
+});
 
 test("PostgreSQL checkpoint rolls back and survives reconnect", { skip: !url }, async () => {
   const admin = new pg.Pool({ connectionString: url });

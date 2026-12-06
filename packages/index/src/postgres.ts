@@ -374,6 +374,39 @@ export class PostgresStore implements IndexStore {
       score: row.score ?? 0,
     }));
   }
+  async searchSnapshot(
+    vector: number[],
+    limit: number,
+    identity: IndexIdentity,
+    checkDeadline: () => void,
+  ): Promise<ChunkHit[]> {
+    checkDeadline();
+    const client = await this.pool.connect();
+    let begun = false;
+    try {
+      checkDeadline();
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      begun = true;
+      checkDeadline();
+      const store = new PostgresStore(
+        { query: client.query.bind(client) } as unknown as pg.Pool,
+        this.dimensions,
+      );
+      const current = await store.getIdentity();
+      if (!current || !identitiesMatch(current, identity))
+        throw new Error("@myceliumhq/index: stale index identity; reopen the index");
+      checkDeadline();
+      const hits = await store.knnSearch(vector, limit);
+      await client.query("COMMIT");
+      begun = false;
+      return hits;
+    } catch (error) {
+      if (begun) await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
   close() {
     return this.pool.end();
   }
@@ -433,11 +466,10 @@ export class PostgresSemanticIndex {
       return fn(store);
     });
   }
-  private searchStore(): IndexStore {
-    return {
-      knnSearch: (vector: number[], limit: number) =>
-        this.withIdentity((store) => store.knnSearch(vector, limit)),
-    } as IndexStore;
+  private searchSnapshot(vector: number[], limit: number, checkDeadline: () => void) {
+    if (!identitiesMatch(identityFromConfig(this.config), this.identity))
+      throw new Error("@myceliumhq/index: stale index identity; reopen the index");
+    return this.store.searchSnapshot(vector, limit, this.identity, checkDeadline);
   }
   sync<TId extends string | number>(adapter: SourceAdapter<TId>, logger?: SyncLogger) {
     return this.withIdentity((store) =>
@@ -499,7 +531,9 @@ export class PostgresSemanticIndex {
   search(term: string | undefined, limit: number, logger?: { warn: (message: string) => void }) {
     return searchSemantic(
       {
-        store: this.searchStore(),
+        store: this.store,
+        knnSearch: (vector, count, checkDeadline) =>
+          this.searchSnapshot(vector, count, checkDeadline),
         embeddingProvider: this.config.embeddingProvider,
         queryTimeoutMs: this.config.queryTimeoutMs,
         logger,
@@ -511,7 +545,9 @@ export class PostgresSemanticIndex {
   searchStrict(term: string | undefined, limit: number): Promise<SemanticMatch[]> {
     return searchSemanticStrict(
       {
-        store: this.searchStore(),
+        store: this.store,
+        knnSearch: (vector, count, checkDeadline) =>
+          this.searchSnapshot(vector, count, checkDeadline),
         embeddingProvider: this.config.embeddingProvider,
         queryTimeoutMs: this.config.queryTimeoutMs,
       },

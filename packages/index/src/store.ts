@@ -2,7 +2,7 @@ import path from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import { LocalSyncLock, withSqliteSyncLock } from "./durable-lock.js";
 import { ensureDir, loadSqliteVecExtension, requireNodeSqlite } from "./host.js";
-import type { ChunkHit, IndexIdentity, UpsertChunk } from "./types.js";
+import { type ChunkHit, type IndexIdentity, identitiesMatch, type UpsertChunk } from "./types.js";
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS semantic_index_meta (
@@ -410,6 +410,28 @@ export class SemanticIndexStore {
       text: row.text,
       score: 1 - row.dist,
     }));
+  }
+
+  searchSnapshot(
+    vector: number[],
+    limit: number,
+    identity: IndexIdentity,
+    checkDeadline: () => void,
+  ): ChunkHit[] {
+    checkDeadline();
+    this.db.exec("BEGIN");
+    try {
+      const current = this.getIdentity();
+      if (!current || !identitiesMatch(current, identity))
+        throw new Error("@myceliumhq/index: stale index identity; reopen the index");
+      checkDeadline();
+      const hits = this.knnSearch(vector, limit);
+      this.db.exec("COMMIT");
+      return hits;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   sourceCount(): number {

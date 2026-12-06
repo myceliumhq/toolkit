@@ -1,9 +1,98 @@
 import { randomUUID } from "node:crypto";
 import pg from "pg";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { openPostgresSemanticIndex, type SourceAdapter } from "./index.js";
+import { PostgresStore } from "./postgres.js";
 
 const url = process.env.TEST_POSTGRES_URL;
+
+test("PostgreSQL identity and vectors stay in the same snapshot during a rebuild", {
+  skip: !url,
+}, async () => {
+  const admin = new pg.Pool({ connectionString: url });
+  const schema = `test_${randomUUID().replaceAll("-", "")}`;
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const connection = new URL(url as string);
+  connection.searchParams.set("options", `-csearch_path=${schema},public`);
+  const config = {
+    connectionString: connection.toString(),
+    embeddingProvider: {
+      id: "fake",
+      model: "old",
+      dimensions: 2,
+      async embedQuery() {
+        return [1, 0];
+      },
+      async embedBatch(texts: string[]) {
+        return texts.map(() => [1, 0]);
+      },
+    },
+    chunkTokens: 400,
+    chunkOverlap: 80,
+    embedConcurrency: 1,
+    maxItemsPerSync: 10,
+    queryTimeoutMs: 3000,
+  };
+  const adapter = (id: string): SourceAdapter<string> => ({
+    name: "fake",
+    async *listChanged() {
+      yield { id, contentHash: id, modifiedAt: "t" };
+    },
+    async fetchContent() {
+      return id;
+    },
+  });
+  let release!: () => void;
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  try {
+    const old = await openPostgresSemanticIndex(config);
+    if (!old.available) throw new Error(old.reason);
+    try {
+      await old.index.sync(adapter("old"));
+      const original = PostgresStore.prototype.knnSearch;
+      const spy = vi.spyOn(PostgresStore.prototype, "knnSearch").mockImplementation(async function (
+        this: PostgresStore,
+        vector,
+        limit,
+      ) {
+        entered();
+        await gate;
+        return original.call(this, vector, limit);
+      });
+      try {
+        const search = old.index.searchStrict("query", 5);
+        await started;
+        const current = await openPostgresSemanticIndex({
+          ...config,
+          embeddingProvider: { ...config.embeddingProvider, model: "new" },
+        });
+        if (!current.available) throw new Error(current.reason);
+        try {
+          await current.index.sync(adapter("new"));
+          release();
+          expect(await search).toMatchObject([{ sourceId: "old" }]);
+        } finally {
+          release();
+          await current.index.close();
+        }
+      } finally {
+        release();
+        spy.mockRestore();
+      }
+    } finally {
+      await old.index.close();
+    }
+  } finally {
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    await admin.end();
+  }
+});
 
 test("PostgreSQL overlapping legacy sync and reconcile wait for the holder", {
   skip: !url,
@@ -34,6 +123,7 @@ test("PostgreSQL overlapping legacy sync and reconcile wait for the holder", {
   };
   let entered!: () => void;
   let release!: () => void;
+  let callbackSearch: () => Promise<void> = async () => {};
   const started = new Promise<void>((resolve) => {
     entered = resolve;
   });
@@ -46,6 +136,7 @@ test("PostgreSQL overlapping legacy sync and reconcile wait for the holder", {
       yield { id: "one", contentHash: "hash", modifiedAt: "tied" };
     },
     async fetchContent() {
+      await callbackSearch();
       entered();
       await blocked;
       return "hello";
@@ -57,9 +148,13 @@ test("PostgreSQL overlapping legacy sync and reconcile wait for the holder", {
   try {
     const opened = await openPostgresSemanticIndex(config);
     if (!opened.available) throw new Error(opened.reason);
+    callbackSearch = async () => {
+      expect(await opened.index.searchStrict("hello", 5)).toEqual([]);
+    };
     try {
       const first = opened.index.sync(adapter);
       await started;
+      expect(await opened.index.searchStrict("hello", 5)).toEqual([]);
       const waiters = Array.from({ length: 12 }, () => opened.index.sync(adapter));
       const reconcile = opened.index.reconcile(adapter);
       const read = await Promise.race([
@@ -72,11 +167,36 @@ test("PostgreSQL overlapping legacy sync and reconcile wait for the holder", {
       for (const result of await Promise.all(waiters)) expect(result.skippedUnchanged).toBe(1);
       expect((await reconcile).deleted).toBe(0);
       expect(await opened.index.sourceCount()).toBe(1);
+      callbackSearch = async () => {};
+      let embeddingReady!: () => void;
+      let releaseEmbedding!: () => void;
+      const embeddingStarted = new Promise<void>((resolve) => {
+        embeddingReady = resolve;
+      });
+      const embeddingGate = new Promise<void>((resolve) => {
+        releaseEmbedding = resolve;
+      });
+      const originalEmbedQuery = config.embeddingProvider.embedQuery;
+      config.embeddingProvider.embedQuery = async () => {
+        embeddingReady();
+        await embeddingGate;
+        return [1, 0];
+      };
+      const pendingSearch = opened.index.searchStrict("hello", 5);
+      const pendingFailure = expect(pendingSearch).rejects.toThrow("stale index identity");
+      await embeddingStarted;
       const current = await openPostgresSemanticIndex({
         ...config,
-        embeddingProvider: { ...config.embeddingProvider, model: "new" },
+        embeddingProvider: {
+          ...config.embeddingProvider,
+          model: "new",
+          embedQuery: originalEmbedQuery,
+        },
       });
       if (!current.available) throw new Error(current.reason);
+      config.embeddingProvider.embedQuery = originalEmbedQuery;
+      releaseEmbedding();
+      await pendingFailure;
       try {
         expect((await current.index.sync(adapter)).processed).toBe(1);
         await expect(opened.index.sync(adapter)).rejects.toThrow("stale index identity");

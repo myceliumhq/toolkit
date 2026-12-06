@@ -302,6 +302,43 @@ test("SQLite identity rebuild failure rolls back index, vectors and durable prog
   }
 });
 
+test("SQLite identity and vectors stay in the same snapshot during a rebuild", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "snapshot-rebuild-"));
+  const file = path.join(dir, "index.db");
+  const raw = new DatabaseSync(file);
+  raw.exec("PRAGMA journal_mode=WAL");
+  raw.close();
+  const a = await SemanticIndexStore.open(file, 1);
+  const b = await SemanticIndexStore.open(file, 1);
+  if (!a.available || !b.available) throw new Error("open failed");
+  const identity = {
+    providerId: "p",
+    model: "old",
+    dimensions: 1,
+    chunkTokens: 10,
+    chunkOverlap: 0,
+  };
+  const upsert = (store: SemanticIndexStore, id: string) =>
+    store.upsertSource(id, id, "t", [
+      { id: `${id}:1-1`, startLine: 1, endLine: 1, text: id, hash: id, embedding: [1] },
+    ]);
+  try {
+    a.store.rebuild(identity);
+    upsert(a.store, "old");
+    const original = a.store.knnSearch.bind(a.store);
+    a.store.knnSearch = (vector, limit) => {
+      b.store.rebuild({ ...identity, model: "new" });
+      upsert(b.store, "new");
+      return original(vector, limit);
+    };
+    expect(a.store.searchSnapshot([1], 5, identity, () => {})).toMatchObject([{ sourceId: "old" }]);
+  } finally {
+    a.store.close();
+    b.store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("SQLite rolls back an add-only enqueue when the writer is killed", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "add-only-crash-"));
   const file = path.join(dir, "index.db");

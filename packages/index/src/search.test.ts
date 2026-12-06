@@ -52,6 +52,42 @@ test("strict search rejects on timeout", async () => {
   }
 });
 
+test("timed-out embedding cannot start a latent vector query", async () => {
+  vi.useFakeTimers();
+  try {
+    let release!: (value: number[]) => void;
+    const embedding = new Promise<number[]>((resolve) => {
+      release = resolve;
+    });
+    const knnSearch = vi.fn(() => []);
+    const deps = {
+      embeddingProvider: {
+        id: "fake",
+        model: "fake",
+        dimensions: 1,
+        embedQuery: () => embedding,
+        async embedBatch() {
+          return [];
+        },
+      },
+      store: { knnSearch } as unknown as IndexStore,
+      queryTimeoutMs: 10,
+    };
+    const strict = searchSemanticStrict(deps, "query", 1);
+    const failed = expect(strict).rejects.toThrow("timed out");
+    const legacy = searchSemantic(deps, "query", 1);
+    await vi.advanceTimersByTimeAsync(10);
+    await failed;
+    expect(await legacy).toEqual([]);
+    release([1]);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(knnSearch).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("strict search rejects a blocking index query that finishes after the deadline", async () => {
   const clock = vi.spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValue(11);
   try {

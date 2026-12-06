@@ -15,17 +15,22 @@ before or after the read. The hash attests only to the last indexed version;
 it is neither an authorization check nor an atomic guarantee about a later
 source lookup or search result. Callers must enforce their own authorization.
 It does not check the handle's index identity; do not use it as evidence that
-the handle is current. Guarded writes and strict searches reject stale handles
-after another handle rebuilds the index with a different identity. Legacy
-search fails open to `[]` and warns instead. Reopen stale handles deliberately;
-opening with an old configuration can itself rebuild the index.
+the handle is current. Guarded writes and searches check identity. A search
+reads identity and vectors in one database snapshot, independent of the sync
+lock: it either uses a consistent pre-rebuild snapshot or rejects a stale
+handle. Legacy search fails open to `[]` and warns instead. Reopen stale
+handles deliberately; opening with an old configuration can itself rebuild.
 
 For failure-aware searches, both handles expose `searchStrict(term, limit)`,
 which resolves to `SemanticMatch[]` and rejects on embedding, index, or query
 timeout errors. An empty or undefined term returns `[]` without a query. The
 existing `search(term, limit, logger?)` remains fail-open and returns `[]` on
-those errors. The timeout does not cancel underlying work; synchronous SQLite
-queries can block the event loop past the deadline and only reject after they return. Neither
+those errors. A timed-out embedding or pool waiter cannot start a vector query
+later, but the timeout cannot cancel embedding or a database query already in
+flight. A timed-out PostgreSQL pool waiter can remain queued until it receives
+and releases a connection, but it does not start a database query. Synchronous
+SQLite queries can block the event loop past the deadline
+and only reject after they return. Neither
 search method authorizes results or makes a hash check atomic with search.
 
 Use this path when the source cannot authoritatively distinguish a deletion

@@ -4,8 +4,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { openSemanticIndex, type SemanticIndex, type SourceAdapter } from "./index.js";
+import { SemanticIndexStore } from "./store.js";
 
 // Deterministic fake: a 4-dim "embedding" derived from character codes, so
 // texts sharing more characters score more similar without needing a real model.
@@ -89,6 +90,64 @@ async function open(config: Partial<Parameters<typeof openSemanticIndex>[0]> = {
 }
 
 describe("openSemanticIndex + sync + search (real sqlite-vec)", () => {
+  test("SQLite timed-out searches do not start a later snapshot", async () => {
+    const provider = fakeEmbeddingProvider();
+    const index = await open({ embeddingProvider: provider, queryTimeoutMs: 10 });
+    let release!: (value: number[]) => void;
+    const embedding = new Promise<number[]>((resolve) => {
+      release = resolve;
+    });
+    provider.embedQuery = () => embedding;
+    const spy = vi.spyOn(SemanticIndexStore.prototype, "searchSnapshot");
+    try {
+      const strict = index.searchStrict("hello", 5);
+      const failure = expect(strict).rejects.toThrow("timed out");
+      const legacy = index.search("hello", 5);
+      await failure;
+      expect(await legacy).toEqual([]);
+      release([1, 0, 0, 0]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      release([1, 0, 0, 0]);
+      spy.mockRestore();
+    }
+  });
+  test("SQLite searches and adapter callbacks do not wait behind sync", async () => {
+    const index = await open({ queryTimeoutMs: 200 });
+    await index.sync(
+      fakeAdapter([{ id: 1, content: "hello", contentHash: "old", modifiedAt: "t" }]),
+    );
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const adapter: SourceAdapter<number> = {
+      name: "fake",
+      async *listChanged() {
+        yield { id: 2, contentHash: "new", modifiedAt: "t" };
+      },
+      async fetchContent() {
+        expect(await index.searchStrict("hello", 5)).toHaveLength(1);
+        entered();
+        await gate;
+        return "new";
+      },
+    };
+    try {
+      const syncing = index.sync(adapter);
+      await started;
+      expect(await index.searchStrict("hello", 5)).toHaveLength(1);
+      release();
+      expect((await syncing).processed).toBe(1);
+    } finally {
+      release();
+    }
+  });
   test("a stale SQLite handle cannot write or search after a same-dimension identity rebuild", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "stale-identity-"));
     const file = path.join(dir, "index.db");
@@ -120,6 +179,45 @@ describe("openSemanticIndex + sync + search (real sqlite-vec)", () => {
         openHandles.splice(openHandles.indexOf(handle), 1);
         handle.close();
       }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  test("SQLite search rejects if identity changes while embedding is pending", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "search-rebuild-"));
+    const file = path.join(dir, "index.db");
+    const provider = fakeEmbeddingProvider({ model: "old" });
+    const old = await open({ dbPath: file, embeddingProvider: provider });
+    let ready!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let current: SemanticIndex | undefined;
+    try {
+      provider.embedQuery = async () => {
+        ready();
+        await gate;
+        return [1, 0, 0, 0];
+      };
+      const search = old.searchStrict("hello", 5);
+      const failure = expect(search).rejects.toThrow("stale index identity");
+      await started;
+      current = await open({
+        dbPath: file,
+        embeddingProvider: fakeEmbeddingProvider({ model: "new" }),
+      });
+      release();
+      await failure;
+    } finally {
+      release();
+      for (const handle of [old, current])
+        if (handle) {
+          openHandles.splice(openHandles.indexOf(handle), 1);
+          handle.close();
+        }
       rmSync(dir, { recursive: true, force: true });
     }
   });
