@@ -8,9 +8,9 @@ import {
 import { type DurableSourceAdapter, runDurableSync } from "./durable-sync.js";
 import { type ReconcileSummary, runReconcile } from "./reconcile.js";
 import { searchSemantic, searchSemanticStrict } from "./search.js";
-import { type OpenStoreResult, SemanticIndexStore } from "./store.js";
+import { type IndexStore, type OpenStoreResult, SemanticIndexStore } from "./store.js";
 import { runIncrementalSync, type SyncLogger, type SyncSummary } from "./sync.js";
-import { type IndexIdentity, identitiesMatch, type SemanticMatch } from "./types.js";
+import { identitiesMatch, identityFromConfig, type SemanticMatch } from "./types.js";
 
 // Entity-shape differences between source systems (paperless documents,
 // trilium notes, ...) live behind this adapter; everything else here is source-agnostic.
@@ -93,13 +93,7 @@ export async function openSemanticIndex(config: SemanticIndexConfig): Promise<Se
   if (!opened.available) return { available: false, reason: opened.reason };
 
   const { store } = opened;
-  const wantedIdentity: IndexIdentity = {
-    providerId: config.embeddingProvider.id,
-    model: config.embeddingProvider.model,
-    dimensions: config.embeddingProvider.dimensions,
-    chunkTokens: config.chunkTokens,
-    chunkOverlap: config.chunkOverlap,
-  };
+  const wantedIdentity = identityFromConfig(config);
   try {
     await store.withSyncLock(async () => {
       const storedIdentity = store.getIdentity();
@@ -115,16 +109,39 @@ export async function openSemanticIndex(config: SemanticIndexConfig): Promise<Se
 }
 
 export class SemanticIndex {
+  private readonly identity;
   constructor(
     private readonly store: SemanticIndexStore,
     private readonly config: SemanticIndexConfig,
-  ) {}
+  ) {
+    this.identity = identityFromConfig(config);
+  }
+
+  private withIdentity<T>(fn: () => Promise<T>): Promise<T> {
+    return this.store.withSyncLock(async () => {
+      const current = this.store.getIdentity();
+      if (
+        !current ||
+        !identitiesMatch(current, this.identity) ||
+        !identitiesMatch(identityFromConfig(this.config), this.identity)
+      )
+        throw new Error("@myceliumhq/index: stale index identity; reopen the index");
+      return fn();
+    });
+  }
+
+  private searchStore(): IndexStore {
+    return {
+      knnSearch: (vector: number[], limit: number) =>
+        this.withIdentity(async () => this.store.knnSearch(vector, limit)),
+    } as IndexStore;
+  }
 
   sync<TId extends string | number>(
     adapter: SourceAdapter<TId>,
     logger?: SyncLogger,
   ): Promise<SyncSummary> {
-    return this.store.withSyncLock(() =>
+    return this.withIdentity(() =>
       runIncrementalSync({
         adapter,
         store: this.store,
@@ -142,7 +159,7 @@ export class SemanticIndex {
     adapter: DurableSourceAdapter<TId>,
     logger?: SyncLogger,
   ) {
-    return this.store.withSyncLock(() =>
+    return this.withIdentity(() =>
       runDurableSync({ adapter, state: this.store, store: this.store, ...this.config, logger }),
     );
   }
@@ -162,11 +179,11 @@ export class SemanticIndex {
   }
 
   startAddOnlyRecovery() {
-    return this.store.withSyncLock(() => this.store.startRecovery("add-only"));
+    return this.withIdentity(() => this.store.startRecovery("add-only"));
   }
 
   recoverAddOnly<TId extends string | number>(adapter: AddOnlyRecoveryAdapter<TId>) {
-    return this.store.withSyncLock(() =>
+    return this.withIdentity(() =>
       runAddOnlyRecovery(adapter, this.store, this.config.maxItemsPerSync),
     );
   }
@@ -192,15 +209,13 @@ export class SemanticIndex {
   }
 
   recoverDurable<TId extends string | number>(adapter: RecoveryAdapter<TId>) {
-    return this.store.withSyncLock(() =>
-      runRecovery(adapter, this.store, this.config.maxItemsPerSync),
-    );
+    return this.withIdentity(() => runRecovery(adapter, this.store, this.config.maxItemsPerSync));
   }
 
   // Deletion backstop -- see reconcile.ts's own doc comment. A no-op
   // (`supported: false`) if the adapter has no listAllIds.
   reconcile<TId extends string | number>(adapter: SourceAdapter<TId>): Promise<ReconcileSummary> {
-    return this.store.withSyncLock(() => runReconcile(adapter, this.store));
+    return this.withIdentity(() => runReconcile(adapter, this.store));
   }
 
   search(
@@ -210,7 +225,7 @@ export class SemanticIndex {
   ): Promise<SemanticMatch[]> {
     return searchSemantic(
       {
-        store: this.store,
+        store: this.searchStore(),
         embeddingProvider: this.config.embeddingProvider,
         queryTimeoutMs: this.config.queryTimeoutMs,
         logger,
@@ -223,7 +238,7 @@ export class SemanticIndex {
   searchStrict(searchTerm: string | undefined, limit: number): Promise<SemanticMatch[]> {
     return searchSemanticStrict(
       {
-        store: this.store,
+        store: this.searchStore(),
         embeddingProvider: this.config.embeddingProvider,
         queryTimeoutMs: this.config.queryTimeoutMs,
       },

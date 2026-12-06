@@ -10,6 +10,20 @@ export interface IndexIdentity {
   chunkOverlap: number;
 }
 
+export function identityFromConfig(config: {
+  embeddingProvider: { id: string; model: string; dimensions: number };
+  chunkTokens: number;
+  chunkOverlap: number;
+}): IndexIdentity {
+  return {
+    providerId: config.embeddingProvider.id,
+    model: config.embeddingProvider.model,
+    dimensions: config.embeddingProvider.dimensions,
+    chunkTokens: config.chunkTokens,
+    chunkOverlap: config.chunkOverlap,
+  };
+}
+
 export function identitiesMatch(a: IndexIdentity, b: IndexIdentity): boolean {
   return (
     a.providerId === b.providerId &&

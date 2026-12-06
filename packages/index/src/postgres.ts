@@ -1,5 +1,5 @@
 import pg from "pg";
-import { withPostgresSyncLock } from "./durable-lock.js";
+import { LocalSyncLock, withPostgresSyncLock } from "./durable-lock.js";
 import {
   type AddOnlyRecoveryAdapter,
   type RecoveryAdapter,
@@ -16,6 +16,7 @@ import {
   type ChunkHit,
   type IndexIdentity,
   identitiesMatch,
+  identityFromConfig,
   type SemanticMatch,
   type UpsertChunk,
 } from "./types.js";
@@ -32,40 +33,59 @@ CREATE TABLE IF NOT EXISTS semantic_recovery (id integer PRIMARY KEY CHECK (id =
 `;
 
 export class PostgresStore implements IndexStore {
+  private readonly localLock = new LocalSyncLock();
   constructor(
     private readonly pool: pg.Pool,
     private readonly dimensions: number,
   ) {}
 
   withSyncLock<T>(fn: (store: PostgresStore) => Promise<T>): Promise<T> {
-    return withPostgresSyncLock(this.pool, (client) => {
-      const query = client.query.bind(client);
-      let tail = Promise.resolve();
-      const acquire = async () => {
-        const previous = tail;
-        let release!: () => void;
-        tail = new Promise<void>((resolve) => {
-          release = resolve;
-        });
-        await previous;
-        return release;
-      };
-      const lockedPool = {
-        async query(text: string, values?: unknown[]) {
-          const release = await acquire();
-          try {
-            return await query(text, values);
-          } finally {
-            release();
-          }
-        },
-        async connect() {
-          const release = await acquire();
-          return { query, release };
-        },
-      } as unknown as pg.Pool;
-      return fn(new PostgresStore(lockedPool, this.dimensions));
-    });
+    return this.localLock.run(() =>
+      withPostgresSyncLock(this.pool, (client) => {
+        const query = client.query.bind(client);
+        let tail = Promise.resolve();
+        const acquire = async () => {
+          const previous = tail;
+          let release!: () => void;
+          tail = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          await previous;
+          return release;
+        };
+        const lockedPool = {
+          async query(text: string, values?: unknown[]) {
+            const release = await acquire();
+            try {
+              return await query(text, values);
+            } finally {
+              release();
+            }
+          },
+          async connect() {
+            const release = await acquire();
+            return { query, release };
+          },
+        } as unknown as pg.Pool;
+        return fn(new PostgresStore(lockedPool, this.dimensions));
+      }),
+    );
+  }
+
+  async getIdentity(): Promise<IndexIdentity | undefined> {
+    const { rows } = await this.pool.query(
+      "SELECT provider_id, model, dimensions, chunk_tokens, chunk_overlap FROM semantic_index_meta WHERE id=1",
+    );
+    const row = rows[0];
+    return (
+      row && {
+        providerId: row.provider_id,
+        model: row.model,
+        dimensions: row.dimensions,
+        chunkTokens: row.chunk_tokens,
+        chunkOverlap: row.chunk_overlap,
+      }
+    );
   }
 
   private validate(vector: number[]) {
@@ -394,12 +414,33 @@ export async function openPostgresSemanticIndex(
 }
 
 export class PostgresSemanticIndex {
+  private readonly identity;
   constructor(
     private readonly store: PostgresStore,
     private readonly config: PostgresSemanticIndexConfig,
-  ) {}
+  ) {
+    this.identity = identityFromConfig(config);
+  }
+  private withIdentity<T>(fn: (store: PostgresStore) => Promise<T>): Promise<T> {
+    return this.store.withSyncLock(async (store) => {
+      const current = await store.getIdentity();
+      if (
+        !current ||
+        !identitiesMatch(current, this.identity) ||
+        !identitiesMatch(identityFromConfig(this.config), this.identity)
+      )
+        throw new Error("@myceliumhq/index: stale index identity; reopen the index");
+      return fn(store);
+    });
+  }
+  private searchStore(): IndexStore {
+    return {
+      knnSearch: (vector: number[], limit: number) =>
+        this.withIdentity((store) => store.knnSearch(vector, limit)),
+    } as IndexStore;
+  }
   sync<TId extends string | number>(adapter: SourceAdapter<TId>, logger?: SyncLogger) {
-    return this.store.withSyncLock((store) =>
+    return this.withIdentity((store) =>
       runIncrementalSync({ adapter, store, ...this.config, logger }),
     );
   }
@@ -407,7 +448,7 @@ export class PostgresSemanticIndex {
     adapter: DurableSourceAdapter<TId>,
     logger?: SyncLogger,
   ) {
-    return this.store.withSyncLock((store) =>
+    return this.withIdentity((store) =>
       runDurableSync({ adapter, state: store, store, ...this.config, logger }),
     );
   }
@@ -424,10 +465,10 @@ export class PostgresSemanticIndex {
     return Promise.reject(new Error("destructive durable recovery is disabled"));
   }
   startAddOnlyRecovery() {
-    return this.store.withSyncLock((store) => store.startRecovery("add-only"));
+    return this.withIdentity((store) => store.startRecovery("add-only"));
   }
   recoverAddOnly<TId extends string | number>(adapter: AddOnlyRecoveryAdapter<TId>) {
-    return this.store.withSyncLock((store) =>
+    return this.withIdentity((store) =>
       runAddOnlyRecovery(adapter, store, this.config.maxItemsPerSync),
     );
   }
@@ -450,17 +491,15 @@ export class PostgresSemanticIndex {
     return this.store.durableStatus();
   }
   recoverDurable<TId extends string | number>(adapter: RecoveryAdapter<TId>) {
-    return this.store.withSyncLock((store) =>
-      runRecovery(adapter, store, this.config.maxItemsPerSync),
-    );
+    return this.withIdentity((store) => runRecovery(adapter, store, this.config.maxItemsPerSync));
   }
   reconcile<TId extends string | number>(adapter: SourceAdapter<TId>) {
-    return this.store.withSyncLock((store) => runReconcile(adapter, store));
+    return this.withIdentity((store) => runReconcile(adapter, store));
   }
   search(term: string | undefined, limit: number, logger?: { warn: (message: string) => void }) {
     return searchSemantic(
       {
-        store: this.store,
+        store: this.searchStore(),
         embeddingProvider: this.config.embeddingProvider,
         queryTimeoutMs: this.config.queryTimeoutMs,
         logger,
@@ -472,7 +511,7 @@ export class PostgresSemanticIndex {
   searchStrict(term: string | undefined, limit: number): Promise<SemanticMatch[]> {
     return searchSemanticStrict(
       {
-        store: this.store,
+        store: this.searchStore(),
         embeddingProvider: this.config.embeddingProvider,
         queryTimeoutMs: this.config.queryTimeoutMs,
       },

@@ -60,13 +60,38 @@ test("PostgreSQL overlapping legacy sync and reconcile wait for the holder", {
     try {
       const first = opened.index.sync(adapter);
       await started;
-      const second = opened.index.sync(adapter);
+      const waiters = Array.from({ length: 12 }, () => opened.index.sync(adapter));
       const reconcile = opened.index.reconcile(adapter);
+      const read = await Promise.race([
+        opened.index.getSourceContentHash("one").then(() => "read"),
+        new Promise<string>((resolve) => setTimeout(() => resolve("starved"), 1000)),
+      ]);
+      expect(read).toBe("read");
       release();
       expect((await first).processed).toBe(1);
-      expect((await second).skippedUnchanged).toBe(1);
+      for (const result of await Promise.all(waiters)) expect(result.skippedUnchanged).toBe(1);
       expect((await reconcile).deleted).toBe(0);
       expect(await opened.index.sourceCount()).toBe(1);
+      const current = await openPostgresSemanticIndex({
+        ...config,
+        embeddingProvider: { ...config.embeddingProvider, model: "new" },
+      });
+      if (!current.available) throw new Error(current.reason);
+      try {
+        expect((await current.index.sync(adapter)).processed).toBe(1);
+        await expect(opened.index.sync(adapter)).rejects.toThrow("stale index identity");
+        await expect(opened.index.startAddOnlyRecovery()).rejects.toThrow("stale index identity");
+        await expect(opened.index.searchStrict("hello", 5)).rejects.toThrow("stale index identity");
+        const warnings: string[] = [];
+        expect(
+          await opened.index.search("hello", 5, { warn: (message) => warnings.push(message) }),
+        ).toEqual([]);
+        expect(warnings).toHaveLength(1);
+        expect(await current.index.searchStrict("hello", 5)).toHaveLength(1);
+        expect(await current.index.getSourceContentHash("one")).toBe("hash");
+      } finally {
+        await current.index.close();
+      }
     } finally {
       release();
       await opened.index.close();

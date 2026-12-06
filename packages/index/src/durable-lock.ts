@@ -6,6 +6,34 @@ export const LOCK_WAIT_MS = 30_000;
 const LOCK_RETRY_MS = 25;
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+export class LocalSyncLock {
+  private tail: Promise<void> = Promise.resolve();
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.tail;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.tail = previous.then(() => gate);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        previous,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("@myceliumhq/index: timed out waiting for sync lock")),
+            LOCK_WAIT_MS,
+          );
+        }),
+      ]);
+      return await fn();
+    } finally {
+      clearTimeout(timer);
+      release();
+    }
+  }
+}
+
 // The lock is held in a separate SQLite database, so index transactions can
 // commit while the OS releases this lock automatically if the process dies.
 export async function withSqliteSyncLock<T>(

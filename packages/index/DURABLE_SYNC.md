@@ -14,6 +14,11 @@ acquire the sync lock: a concurrent sync, deletion, or source update can occur
 before or after the read. The hash attests only to the last indexed version;
 it is neither an authorization check nor an atomic guarantee about a later
 source lookup or search result. Callers must enforce their own authorization.
+It does not check the handle's index identity; do not use it as evidence that
+the handle is current. Guarded writes and strict searches reject stale handles
+after another handle rebuilds the index with a different identity. Legacy
+search fails open to `[]` and warns instead. Reopen stale handles deliberately;
+opening with an old configuration can itself rebuild the index.
 
 For failure-aware searches, both handles expose `searchStrict(term, limit)`,
 which resolves to `SemanticMatch[]` and rejects on embedding, index, or query
@@ -99,11 +104,14 @@ included in the item failure count.
 The file-backed SQLite lock uses a separate `*.sync-lock` SQLite database;
 all cooperating processes must use the same canonical index file and support
 SQLite filesystem locking. PostgreSQL uses a session advisory lock scoped to
-the database and index schema. Contending file-backed operations wait
-asynchronously for up to 30 seconds to acquire the lock, then fail closed;
-PostgreSQL's limit starts after obtaining a pool connection and does not bound
+the database and index schema. SQLite file-lock contention waits asynchronously
+for up to 30 seconds. PostgreSQL same-handle calls queue locally for up to 30
+seconds before acquiring a pool connection; after acquiring one, they wait up
+to another 30 seconds for the database advisory lock. Neither limit bounds
 network or pool waits. Overlapping in-memory SQLite operations wait in order
-with the same 30-second limit. Adapter callbacks must not await another write
+with a 30-second limit. A timed-out operation fails closed; a lost PostgreSQL
+lock session causes its work to fail rather than continue on another client.
+Adapter callbacks must not await another write
 operation on the same index: a reentrant operation cannot acquire the lock
 until its caller returns and will time out.
 These

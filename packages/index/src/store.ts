@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
-import { LOCK_WAIT_MS, withSqliteSyncLock } from "./durable-lock.js";
+import { LocalSyncLock, withSqliteSyncLock } from "./durable-lock.js";
 import { ensureDir, loadSqliteVecExtension, requireNodeSqlite } from "./host.js";
 import type { ChunkHit, IndexIdentity, UpsertChunk } from "./types.js";
 
@@ -71,7 +71,7 @@ export type IndexStore = {
 // Vector-only — the source system's own lexical search supplies the other
 // leg of a hybrid query one level up (see reciprocalRankFusion).
 export class SemanticIndexStore {
-  private syncTail: Promise<void> = Promise.resolve();
+  private readonly localLock = new LocalSyncLock();
   private constructor(
     private readonly db: DatabaseSyncType,
     private readonly indexPath: string,
@@ -79,28 +79,7 @@ export class SemanticIndexStore {
 
   async withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
     if (this.indexPath !== ":memory:") return withSqliteSyncLock(this.indexPath, fn);
-    const previous = this.syncTail;
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    this.syncTail = previous.then(() => gate);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        previous,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error("@myceliumhq/index: timed out waiting for sync lock")),
-            LOCK_WAIT_MS,
-          );
-        }),
-      ]);
-      return await fn();
-    } finally {
-      clearTimeout(timer);
-      release();
-    }
+    return this.localLock.run(fn);
   }
 
   // Never throws — any failure resolves to `{ available: false, reason }` so

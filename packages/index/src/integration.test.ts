@@ -89,6 +89,40 @@ async function open(config: Partial<Parameters<typeof openSemanticIndex>[0]> = {
 }
 
 describe("openSemanticIndex + sync + search (real sqlite-vec)", () => {
+  test("a stale SQLite handle cannot write or search after a same-dimension identity rebuild", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "stale-identity-"));
+    const file = path.join(dir, "index.db");
+    const old = await open({
+      dbPath: file,
+      embeddingProvider: fakeEmbeddingProvider({ model: "old" }),
+    });
+    const current = await open({
+      dbPath: file,
+      embeddingProvider: fakeEmbeddingProvider({ model: "new" }),
+    });
+    const adapter = fakeAdapter([
+      { id: 1, content: "hello", contentHash: "hash", modifiedAt: "tied" },
+    ]);
+    try {
+      expect((await current.sync(adapter)).processed).toBe(1);
+      await expect(old.sync(adapter)).rejects.toThrow("stale index identity");
+      await expect(old.startAddOnlyRecovery()).rejects.toThrow("stale index identity");
+      await expect(old.searchStrict("hello", 5)).rejects.toThrow("stale index identity");
+      const warnings: string[] = [];
+      expect(await old.search("hello", 5, { warn: (message) => warnings.push(message) })).toEqual(
+        [],
+      );
+      expect(warnings).toHaveLength(1);
+      expect(await current.searchStrict("hello", 5)).toHaveLength(1);
+      expect(current.getSourceContentHash("1")).toBe("hash");
+    } finally {
+      for (const handle of [old, current]) {
+        openHandles.splice(openHandles.indexOf(handle), 1);
+        handle.close();
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   test.each([":memory:", "file"])(
     "overlapping legacy sync and reconcile wait on %s",
     async (kind) => {
